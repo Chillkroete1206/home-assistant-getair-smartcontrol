@@ -13,6 +13,7 @@ Custom Home Assistant integration to control and monitor getAir ventilation syst
 > mit deren Erlaubnis verwendet.
 
 ## Features
+- Supported controllers: getAir SmartControl hub (tested), ComfortControl Pro / Pro BT (experimental)
 - Multi-zone support
 - Sensors for temperature, humidity and speed
 - Binary sensors for system state
