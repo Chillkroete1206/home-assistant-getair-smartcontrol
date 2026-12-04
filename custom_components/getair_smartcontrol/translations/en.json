@@ -1,0 +1,272 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "getAir SmartControl setup",
+        "description": "Enter your getAir account credentials",
+        "data": {
+          "auth_url": "Authentication URL",
+          "api_url": "API URL",
+          "client_id": "Client ID",
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "select_device": {
+        "title": "Select device",
+        "description": "Found {device_count} device(s). Please select one:",
+        "data": {
+          "device_id": "Device"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Connection failed: {error_details}",
+      "invalid_credentials": "Invalid credentials",
+      "no_devices": "No devices found",
+      "unknown": "Unexpected error: {error_details}"
+    },
+    "abort": {
+      "already_configured": "Device is already configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "getAir SmartControl options",
+        "description": "Adjust the integration",
+        "data": {
+          "polling_interval": "Polling interval (seconds)",
+          "enable_zone_1": "Enable zone 1",
+          "enable_zone_2": "Enable zone 2",
+          "enable_zone_3": "Enable zone 3",
+          "debug_logging": "Extended logging (debug)"
+        },
+        "data_description": {
+          "debug_logging": "Logs every API request with path, HTTP status, duration and response to the Home Assistant log. Credentials and tokens are never logged. Can stay enabled permanently but produces more log entries. Also see the integration menu → \"Download diagnostics\"."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "system_air_quality": {
+        "name": "Air quality (IAQ)"
+      },
+      "system_air_pressure": {
+        "name": "Air pressure"
+      },
+      "system_humidity": {
+        "name": "Humidity"
+      },
+      "system_temperature": {
+        "name": "Temperature"
+      },
+      "system_runtime": {
+        "name": "Total runtime"
+      },
+      "system_boot_time": {
+        "name": "Boot time"
+      },
+      "system_iaq_accuracy": {
+        "name": "IAQ accuracy"
+      },
+      "system_num_zones": {
+        "name": "Number of zones"
+      },
+      "system_modelock": {
+        "name": "Mode lock"
+      },
+      "last_update": {
+        "name": "Last update"
+      },
+      "connection_status": {
+        "name": "Connection status"
+      },
+      "system_type": {
+        "name": "System type"
+      },
+      "system_version": {
+        "name": "System version"
+      },
+      "system_fw_app_version": {
+        "name": "Firmware version"
+      },
+      "system_notification": {
+        "name": "Notification"
+      },
+      "system_notification_time": {
+        "name": "Notification time"
+      },
+      "zone_temperature": {
+        "name": "Temperature (indoor)"
+      },
+      "zone_humidity": {
+        "name": "Humidity (indoor)"
+      },
+      "zone_outdoor_temperature": {
+        "name": "Temperature (outdoor)"
+      },
+      "zone_outdoor_humidity": {
+        "name": "Humidity (outdoor)"
+      },
+      "zone_runtime": {
+        "name": "Runtime"
+      },
+      "zone_filter_runtime": {
+        "name": "Filter runtime"
+      },
+      "zone_target_temperature": {
+        "name": "Target temperature"
+      },
+      "zone_target_humidity": {
+        "name": "Target humidity range"
+      },
+      "zone_time_profile": {
+        "name": "Active time profile"
+      },
+      "time_profile_1_name": {
+        "name": "Time profile 1 name"
+      },
+      "time_profile_2_name": {
+        "name": "Time profile 2 name"
+      },
+      "time_profile_3_name": {
+        "name": "Time profile 3 name"
+      },
+      "time_profile_4_name": {
+        "name": "Time profile 4 name"
+      },
+      "time_profile_5_name": {
+        "name": "Time profile 5 name"
+      },
+      "time_profile_6_name": {
+        "name": "Time profile 6 name"
+      },
+      "time_profile_7_name": {
+        "name": "Time profile 7 name"
+      },
+      "time_profile_8_name": {
+        "name": "Time profile 8 name"
+      },
+      "time_profile_9_name": {
+        "name": "Time profile 9 name"
+      },
+      "time_profile_10_name": {
+        "name": "Time profile 10 name"
+      }
+    },
+    "binary_sensor": {
+      "system_modelock": {
+        "name": "Mode lock"
+      },
+      "system_supports_auto_update": {
+        "name": "Supports auto update"
+      },
+      "system_auto_update_enabled": {
+        "name": "Auto update enabled"
+      },
+      "zone_data_stale": {
+        "name": "Data frozen"
+      }
+    },
+    "select": {
+      "zone_mode": {
+        "name": "Operating mode",
+        "state": {
+          "ventilate": "Normal ventilation",
+          "ventilate_hr": "Ventilation with heat recovery",
+          "ventilate_inv": "Inverse ventilation",
+          "night": "Night mode",
+          "auto": "Automatic",
+          "rush": "Boost ventilation",
+          "rush_hr": "Boost ventilation with heat recovery",
+          "rush_inv": "Inverse boost ventilation"
+        }
+      },
+      "zone_target_humidity_control": {
+        "name": "Target humidity"
+      },
+      "zone_time_profile_control": {
+        "name": "Time profile"
+      }
+    },
+    "fan": {
+      "zone_1": {
+        "name": "Fan"
+      },
+      "zone_2": {
+        "name": "Fan"
+      },
+      "zone_3": {
+        "name": "Fan"
+      }
+    },
+    "number": {
+      "zone_target_temperature_control": {
+        "name": "Target temperature"
+      },
+      "zone_filter_runtime_control": {
+        "name": "Reset filter runtime"
+      },
+      "zone_time_profile_control": {
+        "name": "Time profile"
+      },
+      "zone_mode_deadline_control": {
+        "name": "Mode deadline (minutes)"
+      },
+      "zone_mode_deadline_unix_control": {
+        "name": "Mode deadline (Unix)"
+      },
+      "zone_mode_deadline_offset_control": {
+        "name": "Mode duration (minutes from now)"
+      }
+    },
+    "switch": {
+      "zone_auto_mode_voc_switch": {
+        "name": "VOC auto mode"
+      },
+      "zone_auto_mode_silent_switch": {
+        "name": "Silent mode"
+      }
+    },
+    "text": {
+      "zone_name": {
+        "name": "Zone name"
+      }
+    },
+    "button": {
+      "zone_reset_filter_runtime": {
+        "name": "Reset filter runtime"
+      },
+      "zone_reset_mode_deadline": {
+        "name": "Reset mode deadline"
+      }
+    },
+    "datetime": {
+      "zone_mode_deadline_datetime_control": {
+        "name": "Mode deadline (date/time)"
+      }
+    }
+  },
+  "entity_component": {
+    "_": {
+      "state": {
+        "ventilate": "Normal ventilation",
+        "ventilate_hr": "Ventilation with heat recovery",
+        "ventilate_inv": "Inverse ventilation",
+        "night": "Night mode",
+        "auto": "Automatic",
+        "rush": "Boost ventilation",
+        "rush_hr": "Boost ventilation with heat recovery",
+        "rush_inv": "Inverse boost ventilation"
+      }
+    }
+  },
+  "issues": {
+    "zone_data_stale": {
+      "title": "getAir: data of {zone} frozen",
+      "description": "Zone {zone} (controller {device}) is running, but its runtime counter has stayed at {runtime} h for {hours} hours. The getAir cloud is probably no longer receiving data from this zone; the values shown are outdated and commands may be rejected with \"Service not connected\".\n\nFix: restart the SmartControl hub. This message disappears by itself once the counter changes again. If that does not help, contact getAir support."
+    }
+  }
+}

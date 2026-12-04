@@ -85,7 +85,7 @@ class GetAirZoneFan(CoordinatorEntity, FanEntity):
             name=self.coordinator.data["zones"][self._zone_idx]["name"],
             manufacturer=MANUFACTURER,
             model="SmartControl Zone",
-            via_device=(DOMAIN, self._device_id),
+            **self.coordinator.zone_via,
         )
 
     @property

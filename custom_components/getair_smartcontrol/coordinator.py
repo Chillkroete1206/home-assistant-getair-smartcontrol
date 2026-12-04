@@ -1,18 +1,33 @@
 """DataUpdateCoordinator für getAir SmartControl."""
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-from homeassistant.exceptions import ConfigEntryAuthFailed
 
 from .api_client import GetAirAPIClient
 
 _LOGGER = logging.getLogger(__name__)
 
 SCAN_INTERVAL = timedelta(seconds=60)
+
+# Number of consecutive failed updates that are bridged with the last known data.
+# After that, entities become unavailable so a real outage is visible in HA.
+MAX_CACHED_FAILURES = 3
+
+# A running zone whose runtime counter (whole hours) does not change for this long
+# is reported as "data frozen": the cloud no longer receives values from that zone
+# (seen on 2026-12-03/04: zone 2 frozen for days, writes failed with "Service not
+# connected"). The counter of a running fan normally ticks once per hour.
+STALE_AFTER_SECONDS = 6 * 3600
+
+
+class _FetchFailed(Exception):
+    """Internal: device.fetch() could not read any data."""
 
 
 class GetAirCoordinator(DataUpdateCoordinator):
@@ -41,6 +56,16 @@ class GetAirCoordinator(DataUpdateCoordinator):
         )
         self.api_client = api_client
         self.device_id = device_id
+        # Zones that exist on the controller (filled by the first successful fetch)
+        self.available_zones: list[int] = []
+        self._consecutive_failures = 0
+        # Frozen-zone detection: zone -> (last runtime value, monotonic time it was
+        # first seen with that value while running, fan running at that poll)
+        self._runtime_tracker: dict[int, tuple[Any, float, bool]] = {}
+        self._stale_zones: set[int] = set()
+        # DeviceInfo kwargs linking zone devices to the controller device.
+        # Replaced in async_setup_entry by via_device_id on HA versions that support it.
+        self.zone_via: dict[str, Any] = {"via_device": ("getair_smartcontrol", device_id)}
         _LOGGER.info(
             "Coordinator initialized for device %s with polling interval %ds",
             device_id,
@@ -53,34 +78,24 @@ class GetAirCoordinator(DataUpdateCoordinator):
 
         :return: Dictionary with device data
         :raises UpdateFailed: If API call fails
-        :raises ConfigEntryAuthFailed: If authentication fails
         """
         _LOGGER.debug("Starting data update for device %s", self.device_id)
 
         try:
-            # Check API connection status
-            if not self.api_client.is_connected():
-                _LOGGER.warning("API client not connected, attempting reconnection...")
-                reconnect_success = await self.hass.async_add_executor_job(
-                    self.api_client.connect
-                )
-                if not reconnect_success:
-                    _LOGGER.error("Failed to reconnect to API")
-                    raise ConfigEntryAuthFailed("API authentication failed - reconnection unsuccessful")
-                _LOGGER.info("Successfully reconnected to API")
+            # (Expired tokens are refreshed by the API before each request;
+            # a failed login is reported as UpdateFailed and retried on the next
+            # interval instead of putting the entry into a permanent error state.)
+            if self.api_client._api is None:
+                connected = await self.hass.async_add_executor_job(self.api_client.connect)
+                if not connected:
+                    raise UpdateFailed("Could not authenticate with the getAir API")
 
-            # Fetch device data in a separate thread to avoid blocking
-            loop = asyncio.get_event_loop()
-            device_data = await loop.run_in_executor(
-                None, self._fetch_device_data
-            )
+            device_data = await self.hass.async_add_executor_job(self._fetch_device_data)
+            self._update_stale_issues(device_data)
 
             _LOGGER.debug("Data update successful for device %s", self.device_id)
             return device_data
 
-        except ConfigEntryAuthFailed:
-            _LOGGER.error("Authentication failed for device %s", self.device_id)
-            raise
         except UpdateFailed:
             raise
         except Exception as err:
@@ -100,11 +115,6 @@ class GetAirCoordinator(DataUpdateCoordinator):
         _LOGGER.debug("_fetch_device_data: Starting for device %s", self.device_id)
 
         try:
-            # Ensure credentials file exists (important for api_cc1 token refresh)
-            if not self.api_client.ensure_credentials_file():
-                _LOGGER.error("_fetch_device_data: Failed to ensure credentials file exists")
-                raise UpdateFailed("Credentials file could not be created or accessed")
-
             # Get device object
             _LOGGER.debug("_fetch_device_data: Getting device object...")
             device = self.api_client.get_device(self.device_id, skip_fetch=True)
@@ -134,151 +144,44 @@ class GetAirCoordinator(DataUpdateCoordinator):
                 _LOGGER.debug("_fetch_device_data: Could not read device state: %s", debug_err)
 
             try:
-                # CRITICAL: First fetch after connect() often fails with 401
-                # Always try twice to handle token activation delay
                 fetch_result = device.fetch()
-                _LOGGER.debug("_fetch_device_data: device.fetch() returned: %s (attempt 1/2)", fetch_result)
+                api = self.api_client._api
 
-                if not fetch_result:
-                    _LOGGER.info("_fetch_device_data: First fetch failed, retrying immediately (token may need time to activate)...")
-                    
-                    # Short wait for token to become active
-                    import time
-                    time.sleep(0.3)
-                    
-                    # Second attempt - this usually succeeds
-                    fetch_result = device.fetch()
-                    _LOGGER.debug("_fetch_device_data: device.fetch() returned: %s (attempt 2/2)", fetch_result)
-                    
-                    if fetch_result:
-                        _LOGGER.info("_fetch_device_data: Second fetch succeeded!")
-
-                if not fetch_result:
-                    # Both immediate attempts failed - now try reconnect
+                # Re-authenticate only if the token was the problem (401 or expired).
+                # Other failures (network, 5xx, 204) are not fixed by a new login and
+                # would only burn the auth provider's rate limit (~5 logins/min).
+                if not fetch_result and api is not None and (
+                    api.last_status == 401 or not api.token_valid()
+                ):
                     _LOGGER.warning(
-                        "_fetch_device_data: Both initial fetch attempts failed. Attempting reconnection..."
+                        "_fetch_device_data: Fetch failed with an invalid token (HTTP %s), re-authenticating",
+                        api.last_status,
+                    )
+                    if self.api_client.connect():
+                        # A brand-new token is sometimes rejected for a moment
+                        time.sleep(1.0)
+                        device = self.api_client.get_device(self.device_id, skip_fetch=True)
+                        fetch_result = bool(device) and device.fetch()
+                    else:
+                        _LOGGER.error("_fetch_device_data: Re-authentication failed")
+
+                if not fetch_result:
+                    raise _FetchFailed(
+                        f"last HTTP status {getattr(api, 'last_status', None)}, "
+                        f"token valid: {api.token_valid() if api else False}"
                     )
 
-                    # Reset the reconnect flag in the API if it exists
-                    if hasattr(self.api_client._api, '_reconnect_in_progress'):
-                        self.api_client._api._reconnect_in_progress = False
-                        _LOGGER.debug("_fetch_device_data: Reset _reconnect_in_progress flag")
-
-                    # Try to reconnect
-                    if self.api_client.connect():
-                        _LOGGER.info("_fetch_device_data: Reconnection successful, waiting for token to become active...")
-
-                        # CRITICAL: Wait for the token to propagate
-                        import time
-                        time.sleep(0.5)
-
-                        # Reset reconnect flag again after our connect
-                        if hasattr(self.api_client._api, '_reconnect_in_progress'):
-                            self.api_client._api._reconnect_in_progress = False
-
-                        # Try multiple times with delays - matches what status_abfragen.py does
-                        max_retries = 3
-                        for retry_attempt in range(max_retries):
-                            _LOGGER.debug(
-                                "_fetch_device_data: Retry attempt %d/%d...",
-                                retry_attempt + 1,
-                                max_retries
-                            )
-
-                            # Get fresh device object
-                            device = self.api_client.get_device(self.device_id, skip_fetch=True)
-                            if not device:
-                                _LOGGER.error("_fetch_device_data: Could not get device on retry %d", retry_attempt + 1)
-                                continue
-
-                            _LOGGER.debug("_fetch_device_data: Attempting fetch (retry %d/%d)...", retry_attempt + 1, max_retries)
-                            fetch_result = device.fetch()
-                            _LOGGER.debug(
-                                "_fetch_device_data: Retry %d fetch returned: %s",
-                                retry_attempt + 1,
-                                fetch_result
-                            )
-
-                            if fetch_result:
-                                _LOGGER.info("_fetch_device_data: Fetch successful on retry %d", retry_attempt + 1)
-                                break
-
-                            # If not the last retry, wait before trying again
-                            if retry_attempt < max_retries - 1:
-                                wait_time = 0.5
-                                _LOGGER.debug("_fetch_device_data: Waiting %s seconds before next retry...", wait_time)
-                                time.sleep(wait_time)
-
-                        if not fetch_result:
-                            _LOGGER.error("_fetch_device_data: All %d retry attempts failed", max_retries)
-                    else:
-                        _LOGGER.error("_fetch_device_data: Reconnection failed")
-
-                    # If still failing after retry
-                    if not fetch_result:
-                        # Try to get more information about why fetch failed
-                        error_details = []
-
-                        # Check if API client is still connected
-                        if hasattr(self.api_client, '_api') and self.api_client._api:
-                            token_status = getattr(self.api_client._api, '_api_token', None)
-                            error_details.append(f"API token present: {token_status is not None}")
-                        else:
-                            error_details.append("API client has no _api object")
-
-                        # Check device internal state
-                        if hasattr(device, '_api'):
-                            error_details.append(f"Device has _api: {device._api is not None}")
-
-                        if hasattr(device, '_last_error'):
-                            error_details.append(f"Device last error: {device._last_error}")
-
-                        # Try to get HTTP response status if available
-                        if hasattr(device, '_last_response'):
-                            error_details.append(f"Last response: {device._last_response}")
-
-                        error_info = ", ".join(error_details) if error_details else "No additional info available"
-
-                        _LOGGER.warning(
-                            "_fetch_device_data: device.fetch() failed for device %s after retry. "
-                            "Details: %s. "
-                            "Returning cached data to keep polling alive. "
-                            "This could indicate: authentication issues, network problems, "
-                            "or device not responding.",
-                            self.device_id,
-                            error_info
-                        )
-                        
-                        # CRITICAL: Return cached data instead of raising exception!
-                        # This prevents the coordinator from stopping polling due to backoff
-                        if self.data:
-                            _LOGGER.info("_fetch_device_data: Returning cached data to keep coordinator polling")
-                            return self.data
-                        else:
-                            # First update ever failed - we have to raise
-                            _LOGGER.error("_fetch_device_data: No cached data available, raising exception")
-                            raise UpdateFailed(f"First fetch failed - no cached data available. {error_info}")
-
-
-            except UpdateFailed:
-                raise
-            except Exception as fetch_exception:
+            except _FetchFailed as fail:
+                return self._handle_fetch_failure(str(fail))
+            except Exception as fetch_exception:  # noqa: BLE001
                 _LOGGER.warning(
-                    "_fetch_device_data: Exception during device.fetch(): %s (type: %s). "
-                    "Returning cached data to keep polling alive.",
+                    "_fetch_device_data: Exception during device.fetch(): %s",
                     fetch_exception,
-                    type(fetch_exception).__name__,
-                    exc_info=True
+                    exc_info=True,
                 )
-                # CRITICAL: Return cached data instead of raising exception
-                if self.data:
-                    _LOGGER.info("_fetch_device_data: Returning cached data after fetch exception")
-                    return self.data
-                else:
-                    # First update ever - have to raise
-                    _LOGGER.error("_fetch_device_data: No cached data, raising UpdateFailed")
-                    raise UpdateFailed(f"Exception during device.fetch(): {fetch_exception}")
+                return self._handle_fetch_failure(f"{type(fetch_exception).__name__}: {fetch_exception}")
 
+            self._consecutive_failures = 0
 
             _LOGGER.debug("_fetch_device_data: Successfully fetched data, compiling system info...")
 
@@ -380,18 +283,19 @@ class GetAirCoordinator(DataUpdateCoordinator):
                     attr_err,
                     dir(device),
                 )
-                # Try to return cached data
-                if self.data:
-                    _LOGGER.info("_fetch_device_data: Returning cached data after AttributeError")
-                    return self.data
-                else:
-                    _LOGGER.error("_fetch_device_data: No cached data, raising UpdateFailed")
-                    raise UpdateFailed(f"Device object missing required attributes: {attr_err}")
+                return self._handle_fetch_failure(f"missing attribute: {attr_err}")
 
 
-            # Fetch data for each zone
-            _LOGGER.debug("_fetch_device_data: Fetching data for zones 1-3...")
-            for zone_idx in range(1, 4):
+            # Fetch data for each zone that exists on this controller
+            # Keep the known zones if a fresh device object could not discover them
+            # (entities exist for them and expect their keys in data["zones"])
+            zone_indices = list(getattr(device, "zone_indices", None) or self.available_zones)
+            if zone_indices != self.available_zones:
+                _LOGGER.info("Available zones for %s: %s", self.device_id, zone_indices)
+                self.available_zones = zone_indices
+            data["system"]["has_system_service"] = getattr(device, "has_system", None)
+            _LOGGER.debug("_fetch_device_data: Fetching data for zones %s...", zone_indices)
+            for zone_idx in zone_indices:
                 try:
                     _LOGGER.debug("_fetch_device_data: Selecting zone %d...", zone_idx)
                     device.select_zone(zone_idx)
@@ -435,6 +339,7 @@ class GetAirCoordinator(DataUpdateCoordinator):
                         "zone_index": zone_idx,
                     }
 
+            self._check_stale_zones(data, time.monotonic())
             _LOGGER.debug("_fetch_device_data: Completed successfully")
             return data
 
@@ -443,18 +348,12 @@ class GetAirCoordinator(DataUpdateCoordinator):
         except Exception as err:
             _LOGGER.warning(
                 "_fetch_device_data: Unexpected error: %s (type: %s). "
-                "Returning cached data to keep polling alive.",
+                "",
                 err,
                 type(err).__name__,
                 exc_info=True
             )
-            # CRITICAL: Return cached data to prevent polling stop
-            if self.data:
-                _LOGGER.info("_fetch_device_data: Returning cached data after unexpected error")
-                return self.data
-            else:
-                _LOGGER.error("_fetch_device_data: No cached data, raising UpdateFailed")
-                raise UpdateFailed(f"Unexpected error fetching device data: {err}")
+            return self._handle_fetch_failure(f"unexpected error: {err}")
 
 
     async def async_set_zone_speed(self, zone_idx: int, speed: float) -> bool:
@@ -480,9 +379,12 @@ class GetAirCoordinator(DataUpdateCoordinator):
                 await self._async_update_data_after_change()
             else:
                 _LOGGER.error("Failed to set zone %d speed to %s", zone_idx, speed)
+                self._raise_command_failed(f"Lüfterstufe Zone {zone_idx} auf {speed}")
 
             return result
 
+        except HomeAssistantError:
+            raise
         except Exception as err:
             _LOGGER.exception("Error setting zone %d speed: %s", zone_idx, err)
             return False
@@ -556,9 +458,12 @@ class GetAirCoordinator(DataUpdateCoordinator):
                 await self._async_update_data_after_change()
             else:
                 _LOGGER.error("Failed to set zone %d mode to %s", zone_idx, mode)
+                self._raise_command_failed(f"Modus Zone {zone_idx} auf {mode}")
 
             return result
 
+        except HomeAssistantError:
+            raise
         except Exception as err:
             _LOGGER.exception("Error setting zone %d mode: %s", zone_idx, err)
             return False
@@ -638,9 +543,12 @@ class GetAirCoordinator(DataUpdateCoordinator):
                 await self._async_update_data_after_change()
             else:
                 _LOGGER.error("Failed to set zone %d %s to %s", zone_idx, property_name, value)
+                self._raise_command_failed(f"{property_name} Zone {zone_idx} auf {value}")
 
             return result
 
+        except HomeAssistantError:
+            raise
         except Exception as err:
             _LOGGER.exception("Error setting zone %d property %s: %s", zone_idx, property_name, err)
             return False
@@ -726,8 +634,11 @@ class GetAirCoordinator(DataUpdateCoordinator):
                 await self._async_update_data_after_change()
             else:
                 _LOGGER.error("Failed to set system %s to %s", property_name, value)
+                self._raise_command_failed(f"System {property_name} auf {value}")
 
             return result
+        except HomeAssistantError:
+            raise
         except Exception as err:
             _LOGGER.exception("Error setting system property %s: %s", property_name, err)
             return False
@@ -772,6 +683,110 @@ class GetAirCoordinator(DataUpdateCoordinator):
         except Exception as err:
             _LOGGER.exception("_set_system_property_sync: Error: %s", err)
             return False
+
+    def _raise_command_failed(self, what: str) -> None:
+        """Raise an error that HA shows to the user, incl. the backend's reason."""
+        api = self.api_client._api
+        log = list(api.request_log) if api else []
+        last_put = next((e for e in reversed(log) if e.get("method") == "PUT"), None)
+        if last_put and last_put.get("status") not in (200, 204):
+            reason = last_put.get("response") or last_put.get("error") or ""
+            raise HomeAssistantError(
+                f"getAir hat den Befehl ({what}) abgelehnt: HTTP {last_put.get('status')} {reason}".strip()
+            )
+        raise HomeAssistantError(f"getAir-Befehl ({what}) fehlgeschlagen - Details im Log")
+
+    def _check_stale_zones(self, data: Dict[str, Any], now: float) -> None:
+        """Flag running zones whose runtime counter stopped changing.
+
+        Sets per zone: ``data_stale`` (bool), ``runtime_unchanged_hours`` (float)
+        and ``runtime_changed`` (True only if a change was actually observed).
+        Time while the fan is stopped (speed 0) does not count, because the
+        counter does not tick then. After an HA restart detection starts over.
+        """
+        for zone_idx, zone in data.get("zones", {}).items():
+            runtime = zone.get("runtime")
+            if runtime is None:
+                continue  # zone could not be read this time; keep its tracker
+            speed = zone.get("speed")
+            running = isinstance(speed, (int, float)) and speed > 0
+
+            previous = self._runtime_tracker.get(zone_idx)
+            changed = previous is not None and previous[0] != runtime
+            # Start counting anew on a change, while stopped and when it starts again
+            if previous is None or changed or not running or not previous[2]:
+                self._runtime_tracker[zone_idx] = (runtime, now, running)
+                unchanged = 0.0
+            else:
+                unchanged = now - previous[1]
+
+            stale = running and unchanged >= STALE_AFTER_SECONDS
+            zone["data_stale"] = stale
+            zone["runtime_unchanged_hours"] = round(unchanged / 3600, 1)
+            zone["runtime_changed"] = changed
+
+            if stale and zone_idx not in self._stale_zones:
+                self._stale_zones.add(zone_idx)
+                _LOGGER.warning(
+                    "Zone %s of %s (%s) is running at speed %s, but its runtime counter has "
+                    "stayed at %s h for %.1f h - the getAir cloud is probably no longer "
+                    "receiving data from this zone. Try restarting the hub.",
+                    zone_idx, self.device_id, zone.get("name"), speed, runtime, unchanged / 3600,
+                )
+            elif changed and zone_idx in self._stale_zones:
+                self._stale_zones.discard(zone_idx)
+                _LOGGER.info(
+                    "Zone %s of %s delivers data again (runtime %s h)",
+                    zone_idx, self.device_id, runtime,
+                )
+
+    def _update_stale_issues(self, data: Dict[str, Any] | None) -> None:
+        """Show a repair issue in HA for frozen zones; remove it once data moves again."""
+        if not data:
+            return
+        from homeassistant.helpers import issue_registry as ir
+
+        from .const import DOMAIN
+
+        for zone_idx, zone in data.get("zones", {}).items():
+            issue_id = f"zone_data_stale_{self.device_id}_{zone_idx}"
+            if zone.get("data_stale"):
+                ir.async_create_issue(
+                    self.hass,
+                    DOMAIN,
+                    issue_id,
+                    is_fixable=False,
+                    severity=ir.IssueSeverity.WARNING,
+                    translation_key="zone_data_stale",
+                    translation_placeholders={
+                        "zone": str(zone.get("name") or f"Zone {zone_idx}"),
+                        "device": self.device_id,
+                        "hours": str(zone.get("runtime_unchanged_hours")),
+                        "runtime": str(zone.get("runtime")),
+                    },
+                )
+            elif zone.get("runtime_changed"):
+                # Also clears an issue left over from before an HA restart
+                ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
+    def _handle_fetch_failure(self, reason: str) -> Dict[str, Any]:
+        """Bridge short outages with the last data, then report the failure.
+
+        :return: cached data while within MAX_CACHED_FAILURES
+        :raises UpdateFailed: without cached data or once the limit is reached
+        """
+        self._consecutive_failures += 1
+        if self.data and self._consecutive_failures <= MAX_CACHED_FAILURES:
+            _LOGGER.warning(
+                "Update of %s failed (%d/%d, %s) - keeping last known values",
+                self.device_id, self._consecutive_failures, MAX_CACHED_FAILURES, reason,
+            )
+            return self.data
+        _LOGGER.error(
+            "Update of %s failed %d time(s) in a row (%s) - marking entities unavailable",
+            self.device_id, self._consecutive_failures, reason,
+        )
+        raise UpdateFailed(f"Could not read data of {self.device_id}: {reason}")
 
     def _log_device_methods(self, device) -> None:
         """Log device methods and attributes for debugging."""

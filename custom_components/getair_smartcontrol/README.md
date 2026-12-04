@@ -2,6 +2,10 @@
 
 Eine vollständige Home Assistant Custom Integration für die getAir SmartControl Lüftungsanlage.
 
+> **Hinweis:** Inoffizielles Community-Projekt, keine offizielle Integration der getAir GmbH und
+> nicht von ihr betreut. Fehler bitte auf GitHub melden, nicht beim getAir-Support. getAir® und das
+> getAir-Logo sind Marken der getAir GmbH; das Logo wird mit deren Erlaubnis verwendet.
+
 ## Features
 
 - ✅ **Multi-Zone Steuerung**: Kontrolle aller 3 Lüftungszonen unabhängig voneinander

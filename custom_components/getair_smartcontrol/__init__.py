@@ -1,9 +1,5 @@
 """getAir SmartControl integration for Home Assistant."""
-import logging
-from typing import Final
-
-from homeassistant.config_entries import ConfigEntry
-"""getAir SmartControl integration for Home Assistant."""
+import inspect
 import logging
 from typing import Final
 
@@ -11,8 +7,9 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers import device_registry as dr
 
-from .api_client import GetAirAPIClient
+from .api_client import GetAirAPIClient, remove_legacy_credential_files
 from .coordinator import GetAirCoordinator
 from .const import (
     DOMAIN,
@@ -20,15 +17,69 @@ from .const import (
     CONF_API_URL,
     CLIENT_ID,
     CONF_DEVICE_ID,
+    CONF_DEBUG_LOGGING,
+    DIAG_CLIENTS,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Logger of the whole package (covers api_cc1, coordinator, platforms, ...)
+_PACKAGE_LOGGER = logging.getLogger(__package__)
+_LOGGING_STATE = f"{DOMAIN}_logging"
+
+
+def _apply_debug_logging(hass: HomeAssistant, exclude_entry_id: str | None = None) -> None:
+    """Switch the package logger to DEBUG while any entry has the option enabled.
+
+    The previous level is remembered and restored once no entry needs debug
+    logging anymore, so a level configured via configuration.yaml survives.
+    """
+    state = hass.data.setdefault(_LOGGING_STATE, {})
+    wanted = any(
+        e.options.get(CONF_DEBUG_LOGGING, False)
+        for e in hass.config_entries.async_entries(DOMAIN)
+        if e.entry_id != exclude_entry_id and not e.disabled_by
+    )
+    active = "previous_level" in state
+
+    if wanted and not active:
+        state["previous_level"] = _PACKAGE_LOGGER.level
+        _PACKAGE_LOGGER.setLevel(logging.DEBUG)
+        _LOGGER.info(
+            "Extended debug logging enabled via integration options (logger '%s')",
+            __package__,
+        )
+    elif not wanted and active:
+        _LOGGER.info("Extended debug logging disabled via integration options")
+        _PACKAGE_LOGGER.setLevel(state.pop("previous_level"))
+
+
+def _log_recent_requests(api_client: GetAirAPIClient, reason: str, count: int = 15) -> None:
+    """Write the last API requests to the log (also without debug logging).
+
+    Makes setup failures reported by users diagnosable from a plain log excerpt.
+    """
+    api = getattr(api_client, "_api", None)
+    entries = list(getattr(api, "request_log", []))[-count:]
+    if not entries:
+        _LOGGER.warning("%s - no API requests recorded", reason)
+        return
+    lines = [
+        f"  {e['time']} {e['method']} {e['path']} -> {e.get('status') or e.get('error')} "
+        f"({e.get('duration_ms')} ms){' ' + e['response'] if e.get('response') else ''}"
+        for e in entries
+    ]
+    _LOGGER.warning(
+        "%s - last %d API requests:\n%s", reason, len(entries), "\n".join(lines)
+    )
 
 PLATFORMS: Final = [Platform.BINARY_SENSOR, Platform.BUTTON, Platform.FAN, Platform.SENSOR, Platform.SELECT, Platform.SWITCH, Platform.NUMBER, Platform.DATETIME]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up getAir SmartControl from a config entry."""
+
+    _apply_debug_logging(hass)
 
     _LOGGER.info("=" * 80)
     _LOGGER.info("Setting up getAir SmartControl integration")
@@ -38,10 +89,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Log configuration (without sensitive data)
     _LOGGER.debug(
-        "Configuration: auth_url=%s, api_url=%s, username=%s, device_id=%s",
+        "Configuration: auth_url=%s, api_url=%s, device_id=%s",
         entry.data.get(CONF_AUTH_URL),
         entry.data.get(CONF_API_URL),
-        entry.data.get(CONF_USERNAME),
         entry.data.get(CONF_DEVICE_ID),
     )
 
@@ -54,9 +104,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         CONF_PASSWORD: entry.data[CONF_PASSWORD],
     }
 
+    # Credentials stay in memory now; delete plain-text files of older versions
+    await hass.async_add_executor_job(remove_legacy_credential_files, hass.config.path())
+
     try:
         _LOGGER.info("Step 1/4: Creating API client")
-        api_client = GetAirAPIClient(credentials_data, hass.config.path())
+        api_client = GetAirAPIClient(credentials_data)
+        hass.data.setdefault(DIAG_CLIENTS, {})[entry.entry_id] = api_client
         _LOGGER.info("API client created successfully")
 
         # Connect to API
@@ -65,6 +119,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         if not connect_result:
             _LOGGER.error("API connection failed")
+            _log_recent_requests(api_client, "API connection failed")
             raise ConfigEntryNotReady("Could not connect to getAir API")
 
         _LOGGER.info("Successfully connected to getAir API")
@@ -125,7 +180,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     except Exception as refresh_err:
         _LOGGER.exception("Failed to fetch initial data: %s", str(refresh_err))
+        _log_recent_requests(api_client, "Initial data fetch failed")
         raise ConfigEntryNotReady(f"Failed to fetch initial data: {refresh_err}")
+
+    # Link zone devices to the controller device. HA >= 2026.x expects the
+    # registry id (via_device_id); older versions only know via_device.
+    dev_reg = dr.async_get(hass)
+    if "via_device_id" in inspect.signature(dev_reg.async_get_or_create).parameters:
+        system_device = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, device_id)},
+        )
+        coordinator.zone_via = {"via_device_id": system_device.id}
+
+    # Only create entities for zones that exist on the controller
+    # (SmartControl Hub: up to 3, ComfortControl Pro / Pro BT: 1)
+    available = set(coordinator.data.get("zones", {})) if coordinator.data else set()
+    _LOGGER.info("Zones on controller: %s", sorted(available) or "none")
 
     # Store coordinator and device info
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
@@ -133,9 +204,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "api_client": api_client,  # Store for cleanup
         "device_id": device_id,
         "enabled_zones": {
-            "zone_1": enable_zone_1,
-            "zone_2": enable_zone_2,
-            "zone_3": enable_zone_3,
+            "zone_1": enable_zone_1 and 1 in available,
+            "zone_2": enable_zone_2 and 2 in available,
+            "zone_3": enable_zone_3 and 3 in available,
         },
     }
 
@@ -166,30 +237,15 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         _LOGGER.info("Successfully unloaded platforms")
 
-        # Cleanup: Remove credentials file if it exists
-        entry_data = hass.data[DOMAIN].pop(entry.entry_id)
-        api_client = entry_data.get("api_client")
-
-        if api_client:
-            await hass.async_add_executor_job(_cleanup_credentials, api_client)
+        hass.data[DOMAIN].pop(entry.entry_id)
+        hass.data.get(DIAG_CLIENTS, {}).pop(entry.entry_id, None)
+        _apply_debug_logging(hass, exclude_entry_id=entry.entry_id)
 
         _LOGGER.debug("Removed entry data from hass.data")
     else:
         _LOGGER.error("Failed to unload platforms")
 
     return unload_ok
-
-
-def _cleanup_credentials(api_client: GetAirAPIClient) -> None:
-    """Clean up credentials file (runs in executor)."""
-    try:
-        if hasattr(api_client, '_credentials_path'):
-            cred_path = api_client._credentials_path
-            if cred_path.exists():
-                cred_path.unlink()
-                _LOGGER.debug("Removed credentials file: %s", cred_path)
-    except Exception as err:
-        _LOGGER.warning("Could not cleanup credentials file: %s", err)
 
 
 async def async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:

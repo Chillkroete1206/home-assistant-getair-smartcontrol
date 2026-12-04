@@ -172,7 +172,7 @@ class GetAirSelect(CoordinatorEntity, SelectEntity):
             name=zone_name,
             manufacturer=MANUFACTURER,
             model="SmartControl Zone",
-            via_device=(DOMAIN, self._device_id),
+            **self.coordinator.zone_via,
         )
 
     @property

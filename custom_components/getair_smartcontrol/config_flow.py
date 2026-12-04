@@ -8,7 +8,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 
-from .const import DOMAIN, CONF_AUTH_URL, CONF_API_URL, CONF_DEVICE_ID, CLIENT_ID
+from .const import DOMAIN, CONF_AUTH_URL, CONF_API_URL, CONF_DEVICE_ID, CLIENT_ID, CONF_DEBUG_LOGGING
 from .api_client import GetAirAPIClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -123,13 +123,16 @@ class GetAirConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
             
             return self.async_create_entry(
-                title=f"getAir {device_name}",
+                title=f"getAir {device_name} ({device_id})",
                 data=data,
             )
         
         # Build device selection schema
         device_options = {
-            d["device_id"]: f"{d['name']} ({d['device_id']})"
+            d["device_id"]: (
+                f"{d['name']} – {len(d['zones'])} Zone(n) ({d['device_id']})"
+                if d.get("zones") else f"{d['name']} ({d['device_id']})"
+            )
             for d in self._devices
         }
         
@@ -216,11 +219,17 @@ class GetAirConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             devices = []
             for dev in api_devices:
                 device_id = dev.device_id
-                device_name = getattr(dev, 'name', None) or f"Device {device_id}"
+                # Label with the model reported by the System service
+                # (e.g. "SCHub-SmartFan", "ComfortControlPro", "ComfortControlProBT")
+                system = api_client._api._request_get(f"devices/{device_id}/services/System") or {}
+                system_type = system.get("system-type") or "getAir"
+                zones = dev.zone_indices or []
+                device_name = system_type
                 
                 devices.append({
                     "device_id": device_id,
                     "name": device_name,
+                    "zones": zones,
                 })
                 _LOGGER.debug("Found device: %s (%s)", device_name, device_id)
             
@@ -261,6 +270,7 @@ class GetAirOptionsFlow(config_entries.OptionsFlow):
             "enable_zone_1": self._config_entry.options.get("enable_zone_1", True),
             "enable_zone_2": self._config_entry.options.get("enable_zone_2", True),
             "enable_zone_3": self._config_entry.options.get("enable_zone_3", True),
+            CONF_DEBUG_LOGGING: self._config_entry.options.get(CONF_DEBUG_LOGGING, False),
         }
         
         _LOGGER.debug("Current options: %s", current_options)
@@ -281,6 +291,10 @@ class GetAirOptionsFlow(config_entries.OptionsFlow):
             vol.Optional(
                 "enable_zone_3",
                 default=current_options["enable_zone_3"],
+            ): bool,
+            vol.Optional(
+                CONF_DEBUG_LOGGING,
+                default=current_options[CONF_DEBUG_LOGGING],
             ): bool,
         })
 

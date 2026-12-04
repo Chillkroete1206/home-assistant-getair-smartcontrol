@@ -102,7 +102,7 @@ class GetAirSwitch(CoordinatorEntity, SwitchEntity):
                 name=zone_name,
                 manufacturer=MANUFACTURER,
                 model="SmartControl Zone",
-                via_device=(DOMAIN, self._device_id),
+                **self.coordinator.zone_via,
             )
         else:
             # System device with full hardware info

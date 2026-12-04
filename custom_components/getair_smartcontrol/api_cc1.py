@@ -6,6 +6,24 @@ import requests
 import json
 import logging
 import time
+from collections import deque
+from datetime import datetime, timezone
+
+# Timeout (seconds) for every HTTP request. Without it a hanging cloud
+# connection blocks the executor thread forever and is never logged.
+REQUEST_TIMEOUT = 20
+
+# Number of HTTP requests kept in memory for the diagnostics download.
+REQUEST_LOG_SIZE = 200
+
+# Auth provider limit (according to getAir): bucket of 10, refilled by 5/min.
+AUTH_RATE_WINDOW = 60
+AUTH_RATE_WARN = 4
+# connect() refuses further auth calls once this many happened within the window
+AUTH_RATE_GUARD = 5
+
+# Maximum number of response characters written to the debug log.
+LOG_BODY_MAX = 500
 
 class ResponseCode(IntEnum):
     """
@@ -52,11 +70,12 @@ class API:
     We assume no liability for any damage caused by the provided content!
     Furthermore, we make no claim to update this API in case of system updates - and thereby arising incompatibilities - or security holes.
     """
-    def __init__(self:API, credentials_path: str = '.credentials'):
+    def __init__(self:API, credentials_path: str | dict = '.credentials'):
         """
         Initializes the API class.
 
-        :param credentials_path: Path to the credentials file
+        :param credentials_path: Credentials as dict (kept in memory only) or path
+                                 to a JSON credentials file (standalone scripts)
         """
         self.AUTO_RECONNECT = True
         self._credentials_path = credentials_path
@@ -69,37 +88,131 @@ class API:
         self._devices = []
         self._reconnect_in_progress = False
 
-        self._logger = logging.getLogger("CC-API").getChild("API")
-        self.set_logging_level(logging.INFO)
+        # Logger lives below the integration's namespace so that the
+        # "debug logging" option and HA's logger settings also cover it.
+        self._logger = logging.getLogger(__name__).getChild("API")
+
+        # Diagnostics: ring buffer of recent HTTP requests and counters
+        self.request_log: deque[dict] = deque(maxlen=REQUEST_LOG_SIZE)
+        self.stats: dict[str, Any] = {
+            "requests": 0,
+            "failed_requests": 0,
+            "status_counts": {},
+            "logins": 0,
+            "token_refreshes": 0,
+            "last_success": None,
+            "last_failure": None,
+        }
+        self.last_status: int | None = None
+        self._auth_times: deque[float] = deque(maxlen=20)
 
     def set_logging_level(self:API, level:int=logging.INFO) -> None:
         """
-        Sets the logging level.
+        Sets the logging level of the API logger.
 
         :param level: logging level
         """
-        logging.basicConfig(level=level)
+        self._logger.setLevel(level)
+
+    def _http(self:API, method:str, url:str, path:str, *, auth:bool=False, **kwargs) -> requests.Response:
+        """
+        Send an HTTP request, log it and record it for diagnostics.
+
+        :param method: HTTP method
+        :param url: full URL
+        :param path: short label for logs (API path or "auth")
+        :param auth: True for requests against the auth provider (bodies are never logged)
+        :return: the response; raises requests.RequestException on network errors
+        """
+        start = time.monotonic()
+        entry: dict[str, Any] = {
+            "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "method": method,
+            "path": path,
+            "status": None,
+            "duration_ms": None,
+        }
+        self.stats["requests"] += 1
+        try:
+            response = requests.request(method, url, timeout=REQUEST_TIMEOUT, **kwargs)
+        except requests.RequestException as e:
+            entry["duration_ms"] = int((time.monotonic() - start) * 1000)
+            entry["error"] = f"{type(e).__name__}: {e}"
+            self.last_status = None
+            self._record(entry, ok=False)
+            self._logger.warning("%s %s failed after %d ms: %s", method, path, entry["duration_ms"], entry["error"])
+            raise
+
+        entry["duration_ms"] = int((time.monotonic() - start) * 1000)
+        entry["status"] = response.status_code
+        entry["bytes"] = len(response.content or b"")
+        self.last_status = response.status_code
+        # 204 is fine for PUT, but for GET it means "no data" -> counts as failure
+        ok = response.status_code == ResponseCode.OK or (
+            response.status_code == ResponseCode.NO_CONTENT and method != "GET")
+        if not ok and not auth:
+            entry["response"] = (response.text or "")[:LOG_BODY_MAX]
+        self._record(entry, ok=ok)
+
+        if self._logger.isEnabledFor(logging.DEBUG):
+            body = "<auth response hidden>" if auth else (response.text or "")[:LOG_BODY_MAX]
+            sent = ""
+            if not auth and kwargs.get("data") is not None:
+                sent = f" payload={str(kwargs['data'])[:LOG_BODY_MAX]}"
+            self._logger.debug(
+                "%s %s -> %s (%d ms)%s response=%s",
+                method, path, response.status_code, entry["duration_ms"], sent, body,
+            )
+        return response
+
+    def _record(self:API, entry:dict, ok:bool) -> None:
+        """Store a request entry and update counters."""
+        self.request_log.append(entry)
+        key = str(entry["status"]) if entry["status"] is not None else "network_error"
+        self.stats["status_counts"][key] = self.stats["status_counts"].get(key, 0) + 1
+        if ok:
+            self.stats["last_success"] = entry["time"]
+        else:
+            self.stats["failed_requests"] += 1
+            self.stats["last_failure"] = entry
+
+    def _note_auth_call(self:API, kind:str) -> None:
+        """Count auth calls and warn when the auth provider's rate limit gets close."""
+        now = time.monotonic()
+        self._auth_times.append(now)
+        self.stats["logins" if kind == "login" else "token_refreshes"] += 1
+        recent = sum(1 for t in self._auth_times if now - t <= AUTH_RATE_WINDOW)
+        if recent >= AUTH_RATE_WARN:
+            self._logger.warning(
+                "%d auth calls within %ds (latest: %s). The getAir auth provider allows only "
+                "~5 per minute; further logins may be rejected.",
+                recent, AUTH_RATE_WINDOW, kind,
+            )
 
     def _load_credentials(self:API) -> dict:
         """
-        Load credentials from a JSON file.
+        Load credentials from memory (dict) or from a JSON file.
 
         :return: A dictionary with username and password.
         """
-        try:
-            with open(self._credentials_path, "r") as file:
-                credentials = json.load(file)
-                for key in ['auth_url','api_url','username','password']:
-                    if key not in credentials.keys():
-                        self._logger.error(f"Key {key} not found in credentials")
-                        return {}
-                self._auth_url = credentials['auth_url']
-                self._api_url = credentials['api_url']
-                self._client_id = credentials['client_id']
-                return credentials
-        except (FileNotFoundError, json.JSONDecodeError) as e:
-            self._logger.error(f"Can't load credentials: {e}")
-            return {}
+        if isinstance(self._credentials_path, dict):
+            credentials = dict(self._credentials_path)
+        else:
+            try:
+                with open(self._credentials_path, "r") as file:
+                    credentials = json.load(file)
+            except (FileNotFoundError, json.JSONDecodeError) as e:
+                self._logger.error(f"Can't load credentials: {e}")
+                return {}
+
+        for key in ['auth_url','api_url','client_id','username','password']:
+            if key not in credentials:
+                self._logger.error(f"Key {key} not found in credentials")
+                return {}
+        self._auth_url = credentials['auth_url']
+        self._api_url = credentials['api_url']
+        self._client_id = credentials['client_id']
+        return credentials
 
     def _get_api_token(self:API) -> str | None:
         """
@@ -122,8 +235,9 @@ class API:
             }
 
         try:
-            response = requests.post(f"{self._auth_url}",
-                                     data=json.dumps(payload), headers=headers)
+            self._note_auth_call("login")
+            response = self._http("POST", f"{self._auth_url}", "auth (password login)", auth=True,
+                                  data=json.dumps(payload), headers=headers)
             if response.status_code == ResponseCode.OK:
                 response_data = response.json()
                 if response_data.get("refresh_token"):
@@ -136,7 +250,7 @@ class API:
                     self._logger.debug(f"Token acquired, expires at {self._token_expires_at}")
                     return self._api_token
                 else:
-                    self._logger.error("Authentication failed:", response_data.get('status'))
+                    self._logger.error("Authentication failed: %s", response_data.get('status'))
             else:
                 self._logger.error(f"Error: {ResponseCode.description(response.status_code)} | {response.text}")
         except requests.RequestException as e:
@@ -162,8 +276,9 @@ class API:
         }
 
         try:
-            response = requests.post(f"{self._auth_url}",
-                                     data=json.dumps(payload), headers=headers)
+            self._note_auth_call("refresh")
+            response = self._http("POST", f"{self._auth_url}", "auth (token refresh)", auth=True,
+                                  data=json.dumps(payload), headers=headers)
             if response.status_code == ResponseCode.OK:
                 response_data = response.json()
                 if response_data.get('access_token'):
@@ -185,6 +300,25 @@ class API:
             self._logger.error(f"Request error during refresh: {e}")
         return None
 
+    def token_valid(self:API) -> bool:
+        """True if an access token exists and has not (nearly) expired."""
+        return bool(self._api_token) and bool(self._token_expires_at) and time.time() < self._token_expires_at
+
+    def _ensure_token(self:API) -> None:
+        """Refresh an expired token before a request instead of waiting for a 401."""
+        if self._api_token and not self.token_valid() and not self._reconnect_in_progress:
+            self._logger.debug("Access token expired, refreshing before request")
+            self._reconnect_in_progress = True
+            try:
+                self.connect()
+            finally:
+                self._reconnect_in_progress = False
+
+    def _token_rejected(self:API, path:str) -> None:
+        """Mark the token as invalid after a 401 so the next request refreshes it."""
+        self._logger.warning("%s: token rejected (401) - will refresh it", path)
+        self._token_expires_at = 0
+
     def _request_get(self:API,path:str="", retry_count:int=0) -> Any | None:
         """
         Sending a get request to the given path including authorization header.
@@ -193,23 +327,19 @@ class API:
         :param retry_count: Internal counter to avoid infinite recursion
         :return: JSON decoded object or None on failure
         """
+        self._ensure_token()
         try:
             headers = {'Authorization': f'Bearer {self._api_token}','Content-Type': 'application/json'}
-            response = requests.get(f'{self._api_url}{path}', headers=headers)
+            response = self._http("GET", f'{self._api_url}{path}', path, headers=headers)
             if response.status_code == ResponseCode.OK:
-                self._logger.debug("Get request succeeded for path: %s", path)
                 return response.json()
+            elif response.status_code == ResponseCode.NO_CONTENT:
+                self._logger.warning(
+                    "GET %s returned 204 No Content - the backend has no data for this "
+                    "service/device ID (wrong device ID scheme or zone not present?)", path)
             elif response.status_code == ResponseCode.UNAUTHORIZED:
-                # Log path being requested for debugging
-                if retry_count == 0:
-                    self._logger.warning("Got 401 for path: %s (retry_count=%d), attempting to reconnect once", path, retry_count)
-                else:
-                    try:
-                        error_data = response.json()
-                        self._logger.error("Got 401 for path: %s (retry_count=%d): %s", path, retry_count, error_data)
-                    except:
-                        self._logger.error("Got 401 for path: %s (retry_count=%d) but reconnect disabled or already attempted", path, retry_count)
-                
+                self._token_rejected(f"GET {path}")
+
                 # Only retry ONCE per request - first API call after auth often fails
                 # The server may need a brief delay before newly obtained tokens are valid
                 if self.AUTO_RECONNECT and not self._reconnect_in_progress and retry_count == 0:
@@ -223,9 +353,11 @@ class API:
                         return self._request_get(path=path, retry_count=1)
                     self._reconnect_in_progress = False
             else:
-                self._logger.error(f"Error: {ResponseCode.description(response.status_code)}")
+                self._logger.error("GET %s failed: HTTP %s (%s) %s", path, response.status_code,
+                                   ResponseCode.description(response.status_code),
+                                   (response.text or "")[:LOG_BODY_MAX])
         except requests.RequestException as e:
-            self._logger.error(f"Request error (GET): {e}")
+            self._logger.error("Request error (GET %s): %s", path, e)
 
         return None
 
@@ -238,17 +370,17 @@ class API:
         :param retry_count: Internal counter to avoid infinite recursion
         :return: JSON decoded object or None on failure
         """
+        self._ensure_token()
         try:
             headers = {'Authorization': f'Bearer {self._api_token}','Content-Type': 'application/json'}
             payload = json.dumps(data)
-            response = requests.put(f'{self._api_url}{path}', data=payload, headers=headers)
+            response = self._http("PUT", f'{self._api_url}{path}', path, data=payload, headers=headers)
             if response.status_code == ResponseCode.OK:
-                self._logger.debug("Put request succeeded")
                 return response.json()
             elif response.status_code == ResponseCode.NO_CONTENT:
-                self._logger.debug("Put request succeeded with no answer")
                 return
             elif response.status_code == ResponseCode.UNAUTHORIZED:
+                self._token_rejected(f"PUT {path}")
                 # Only retry ONCE per request - first API call after auth often fails
                 # The server may need a brief delay before newly obtained tokens are valid
                 if self.AUTO_RECONNECT and not self._reconnect_in_progress and retry_count == 0:
@@ -262,12 +394,14 @@ class API:
                         return self._request_put(path=path,data=data, retry_count=1)
                     self._reconnect_in_progress = False
                 else:
-                    self._logger.error("Got 401, but reconnect disabled or already attempted")
+                    self._logger.error("PUT %s got 401, but reconnect disabled or already attempted", path)
             else:
-                self._logger.error(f"Error: {ResponseCode.description(response.status_code)}")
+                self._logger.error("PUT %s failed: HTTP %s (%s) payload=%s response=%s", path,
+                                   response.status_code, ResponseCode.description(response.status_code),
+                                   payload[:LOG_BODY_MAX], (response.text or "")[:LOG_BODY_MAX])
 
         except requests.RequestException as e:
-            self._logger.error(f"Request error (PUT): {e}")
+            self._logger.error("Request error (PUT %s): %s", path, e)
         return None
 
     def connect(self:API = None) -> API | None:
@@ -278,6 +412,17 @@ class API:
         """
         if not self:
             return API().connect()
+
+        # Protect the auth provider's rate limit (bucket of 10, refilled 5/min):
+        # rather skip this attempt than lock the account out for minutes.
+        now = time.monotonic()
+        recent = sum(1 for t in self._auth_times if now - t <= AUTH_RATE_WINDOW)
+        if recent >= AUTH_RATE_GUARD:
+            self._logger.error(
+                "Skipping (re)authentication: already %d auth calls within %ds "
+                "(getAir allows ~5/min). Will retry on the next update.",
+                recent, AUTH_RATE_WINDOW)
+            return None
 
         self._logger.info("Attempting to connect/reconnect...")
 
@@ -304,23 +449,57 @@ class API:
 
         :return: List of device objects, connected to the account
         """
-        response = self._request_get("devices/")
-
-        self._logger.debug(f"Active devices found: {response}")
-
-        if not response:
+        zone_map = self.get_zone_map()
+        if zone_map is None:
             return []
 
-        for entry in response:
-            mac = entry.get("deviceIdentifier","")
-            if len(mac) != 12:
-                pass
-            else:
-                self._devices.append(Device(device_id=mac,api=self))
+        self._devices = []
+        for mac, zones in zone_map.items():
+            device = Device(device_id=mac, api=self, skip_fetch=True)
+            device.zone_indices = zones or None  # None -> probe on first fetch
+            self._devices.append(device)
 
         if not self._devices:
             self._logger.debug("Could not find any device")
         return self._devices.copy()
+
+    def get_zone_map(self:API) -> dict[str, list[int]] | None:
+        """
+        Read the device list of the account and group it by device.
+
+        The backend lists every controller by its MAC ("AABBCCDDEEFF") and each of
+        its zones as "<n>.AABBCCDDEEFF". This holds for the SmartControl Hub
+        (zones 1-3) as well as for ComfortControl Pro / Pro BT (zone 1).
+
+        :return: {MAC: [zone indices]} or None if the list could not be read
+        """
+        response = self._request_get("devices/")
+        if response is None:
+            return None
+
+        zone_map: dict[str, list[int]] = {}
+        zone_ids: list[tuple[int, str]] = []
+        for entry in response:
+            ident = str(entry.get("deviceIdentifier", "")).upper()
+            prefix, _, mac = ident.rpartition(".")
+            if len(mac) != 12:
+                self._logger.debug("Ignoring unknown device identifier %s", ident)
+                continue
+            if not prefix:
+                zone_map.setdefault(mac, [])
+            elif prefix.isdigit():
+                zone_ids.append((int(prefix), mac))
+            else:
+                self._logger.debug("Ignoring unknown device identifier %s", ident)
+
+        for idx, mac in zone_ids:
+            if mac in zone_map and 1 <= idx <= 3:
+                zone_map[mac].append(idx)
+        for mac in zone_map:
+            zone_map[mac].sort()
+
+        self._logger.debug("Device list: %s", zone_map)
+        return zone_map
 
     def get_device(self:API,deviceID:str, skip_fetch:bool = True) -> Device | None:
         """
@@ -426,22 +605,71 @@ class Device:
 
         self._logger = self._api._logger.getChild("Device")
 
+        # Zone indices (1-3) that exist on this controller. None = not yet known,
+        # discovered on the first fetch (device list, then probing).
+        self.zone_indices: list[int] | None = None
+        # False if the backend has no System service for this ID (HTTP 204)
+        self.has_system: bool | None = None
+
         if not skip_fetch:
             self.fetch()
 
         self.select_zone(0)
 
+    def discover_zones(self:Device) -> list[int]:
+        """
+        Determine which zones exist on this controller.
+
+        1. Device list of the account ("<n>.<MAC>" entries)
+        2. Fallback: probe zones 1-3 and keep those that return data
+
+        :return: sorted list of zone indices (may be empty)
+        """
+        zones: list[int] = []
+        zone_map = self._api.get_zone_map()
+        if zone_map and zone_map.get(self.device_id):
+            zones = zone_map[self.device_id]
+            self._logger.info("Zones of %s from device list: %s", self.device_id, zones)
+        else:
+            for i in range(1, 4):
+                if self._api._request_get(f"devices/{i}.{self.device_id}/services/Zone"):
+                    zones.append(i)
+            self._logger.info("Zones of %s from probing: %s", self.device_id, zones)
+        # Also store an empty result so discovery is not repeated on every poll
+        # (a reconnect creates a fresh Device object and discovers again).
+        self.zone_indices = zones
+        return zones
+
     def fetch(self:Device) -> bool:
         """
         Attempts to retrieve the latest data from the backend.
 
+        The System service and every known zone are read. Missing parts are
+        logged and skipped; the fetch only fails if nothing could be read.
+
         :return: True if the fetch was successful, False otherwise.
         """
         try:
+            if self.zone_indices is None:
+                self.discover_zones()
+
+            fetched_any = False
+
             system_data = self._api._request_get(f"devices/{self.device_id}/services/System")
-            if not system_data:
-                self._logger.debug("Empty System data")
-                return False
+            if system_data:
+                self.has_system = True
+                fetched_any = True
+            else:
+                if self._api.last_status == ResponseCode.NO_CONTENT:
+                    # Backend has no System service for this ID (seen on some models)
+                    if self.has_system is not False:
+                        self._logger.warning("No System data for %s (HTTP 204) - continuing with zone data only",
+                                             self.device_id)
+                    self.has_system = False
+                else:
+                    self._logger.warning("Reading System data of %s failed (HTTP %s)",
+                                         self.device_id, self._api.last_status)
+                system_data = {}
 
             for attr in self._system.__dict__:
                 key = attr.replace("_","-")
@@ -452,12 +680,14 @@ class Device:
                     self._logger.warning(f"Can't update value {key}. {e}")
                     return False
 
-            for i in range(1,4):
+            for i in self.zone_indices or []:
 
                 zone_data = self._api._request_get(f"devices/{i}.{self.device_id}/services/Zone")
                 if not zone_data:
-                    self._logger.debug("Empty Zone data")
-                    return False
+                    self._logger.warning("No data for zone %d of %s (HTTP %s) - keeping previous values",
+                                         i, self.device_id, self._api.last_status)
+                    continue
+                fetched_any = True
 
                 if not self._zones[i]:
                     self._zones[i] = Device._Zone()
@@ -475,7 +705,11 @@ class Device:
             self._logger.error(f"Error on updating values. {e}")
             return False
 
-        return True
+        if not fetched_any:
+            self._logger.error(
+                "Neither System nor zone data could be read for %s (zones: %s). "
+                "Check the device ID and the request log.", self.device_id, self.zone_indices)
+        return fetched_any
 
     def push(self:Device) -> bool:
         """
@@ -483,19 +717,27 @@ class Device:
 
         :return: True if the push was successful, False otherwise.
         """
+        success = True
         try:
             if len(self._system_changed):
-                resp1 = self._api._request_put(f"devices/{self.device_id}/services/System",self._system_changed)
+                self._api._request_put(f"devices/{self.device_id}/services/System",self._system_changed)
+                if self._api.last_status not in (ResponseCode.OK, ResponseCode.NO_CONTENT):
+                    self._logger.error("Push of System values %s failed (HTTP %s)",
+                                       self._system_changed, self._api.last_status)
+                    success = False
                 self._system_changed.clear()
             for i in range(4):
                 if len(self._zones_changed[i]):
-                    resp2 = self._api._request_put(f"devices/{i}.{self.device_id}/services/Zone",self._zones_changed[i])
+                    self._api._request_put(f"devices/{i}.{self.device_id}/services/Zone",self._zones_changed[i])
+                    if self._api.last_status not in (ResponseCode.OK, ResponseCode.NO_CONTENT):
+                        self._logger.error("Push of zone %d values %s failed (HTTP %s)",
+                                           i, self._zones_changed[i], self._api.last_status)
+                        success = False
                     self._zones_changed[i].clear()
         except Exception as e:
             self._logger.error(f"Error on pushing values. {e}")
             return False
-        #ToDo check resp code
-        return True
+        return success
 
     def update(self:Device) -> bool:
         """
@@ -505,7 +747,7 @@ class Device:
         :return: True if the update was successful, False otherwise.
         """
 
-        if not self.push() and self.fetch():
+        if not (self.push() and self.fetch()):
             self._logger.info("Updating of device values was not successful.")
             return False
         return True

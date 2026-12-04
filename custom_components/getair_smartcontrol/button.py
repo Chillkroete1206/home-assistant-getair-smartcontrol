@@ -98,7 +98,7 @@ class GetAirButton(CoordinatorEntity, ButtonEntity):
             name=zone_name,
             manufacturer=MANUFACTURER,
             model="SmartControl Zone",
-            via_device=(DOMAIN, self._device_id),
+            **self.coordinator.zone_via,
         )
 
     async def async_press(self) -> None:

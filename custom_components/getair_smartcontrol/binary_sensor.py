@@ -3,10 +3,12 @@ import logging
 from dataclasses import dataclass
 
 from homeassistant.components.binary_sensor import (
+    BinarySensorDeviceClass,
     BinarySensorEntity,
     BinarySensorEntityDescription,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -54,6 +56,21 @@ BINARY_SENSOR_DESCRIPTIONS = [
         zone_idx=None,
     ),
 ]
+
+# Per zone: "data frozen" problem sensor (see GetAirCoordinator._check_stale_zones)
+for _zone_idx in range(1, 4):
+    BINARY_SENSOR_DESCRIPTIONS.append(
+        GetAirBinarySensorEntityDescription(
+            key="data_stale",
+            translation_key="zone_data_stale",
+            name="Daten eingefroren",
+            icon="mdi:database-clock-outline",
+            device_class=BinarySensorDeviceClass.PROBLEM,
+            entity_category=EntityCategory.DIAGNOSTIC,
+            data_key="data_stale",
+            zone_idx=_zone_idx,
+        )
+    )
 
 
 class GetAirBinarySensor(CoordinatorEntity, BinarySensorEntity):
@@ -110,7 +127,7 @@ class GetAirBinarySensor(CoordinatorEntity, BinarySensorEntity):
                 name=zone_name,
                 manufacturer=MANUFACTURER,
                 model="SmartControl Zone",
-                via_device=(DOMAIN, self._device_id),
+                **self.coordinator.zone_via,
             )
         else:
             # System device with full hardware info
@@ -136,6 +153,17 @@ class GetAirBinarySensor(CoordinatorEntity, BinarySensorEntity):
         else:
             system_data = self.coordinator.data["system"]
             return system_data.get(self.entity_description.data_key)
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        """Expose how long the runtime counter has not changed (frozen-data sensor)."""
+        if self.entity_description.data_key != "data_stale" or not self.coordinator.data:
+            return None
+        zone_data = self.coordinator.data["zones"].get(self._zone_idx, {})
+        return {
+            "runtime_unchanged_hours": zone_data.get("runtime_unchanged_hours"),
+            "runtime_hours": zone_data.get("runtime"),
+        }
 
 
 async def async_setup_entry(
